@@ -1,4 +1,4 @@
-name: Build VoxelLive Independent APK and PC Bridge
+name: VoxelLive 3.3.1 - APK and Windows Bridge
 
 on:
   workflow_dispatch:
@@ -14,11 +14,20 @@ jobs:
   android:
     name: Build VoxelLive Android APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check project files
+        shell: bash
+        run: |
+          test -f app/build.gradle.kts || { echo 'ERROR: app/build.gradle.kts tidak ditemukan. Upload isi folder project ke ROOT repository.'; exit 1; }
+          test -f app/src/main/assets/voxel_payload/app.imy || { echo 'ERROR: payload app.imy tidak ditemukan.'; exit 1; }
+          test -f app/src/main/python/local_launcher.py || { echo 'ERROR: local_launcher.py tidak ditemukan.'; exit 1; }
+          test -f bridge/pc_bridge.py || { echo 'ERROR: bridge/pc_bridge.py tidak ditemukan.'; exit 1; }
+          echo 'Struktur project ditemukan.'
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -31,45 +40,128 @@ jobs:
         with:
           python-version: '3.14'
 
+      - name: Configure Gradle and Chaquopy in this workflow
+        shell: bash
+        run: |
+          # Tulis konfigurasi Gradle yang konsisten dari satu workflow file.
+          # Chaquopy 17.0.0 plugin marker tersedia di Maven Central dan mendukung Python 3.14.
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  mavenCentral()
+                  google()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "VoxelLive-Independent"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.10.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.20" apply false
+              id("com.chaquo.python") version "17.0.0" apply false
+          }
+          EOF
+
+          # setup-python membuat interpreter terpilih tersedia sebagai `python`.
+          python - <<'PY'
+          from pathlib import Path
+          path = Path("app/build.gradle.kts")
+          text = path.read_text(encoding="utf-8")
+          if 'id("com.chaquo.python")' not in text:
+              raise SystemExit('Plugin com.chaquo.python tidak ditemukan di app/build.gradle.kts')
+          if 'version = "3.14"' not in text:
+              raise SystemExit('Konfigurasi Chaquopy Python 3.14 tidak ditemukan; build dihentikan agar payload tidak dibangun dengan versi Python yang salah.')
+          text = text.replace('buildPython("python3.14")', 'buildPython("python")')
+          path.write_text(text, encoding="utf-8")
+          print("Gradle root, plugin repositories, Chaquopy 17.0.0, dan buildPython sudah disiapkan.")
+          PY
+
+      - name: Verify Python version
+        shell: bash
+        run: |
+          python --version
+          python -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version'
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
 
-      - name: Install Android SDK packages
+      - name: Install Android SDK 36
+        shell: bash
         run: |
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0"
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Run Python runtime and bridge tests
+      - name: Run project unit tests
+        shell: bash
         run: python -m unittest discover -s tests -v
 
       - name: Check Python syntax
+        shell: bash
         run: |
-          python -m py_compile app/src/main/python/local_launcher.py app/src/main/python/pc_event_bridge.py bridge/pc_bridge.py
+          python -m py_compile \
+            app/src/main/python/local_launcher.py \
+            app/src/main/python/pc_event_bridge.py \
+            bridge/pc_bridge.py
+
+      - name: Check dashboard JavaScript syntax
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          archive = Path("app/src/main/assets/voxel_payload/app.imy")
+          output = Path("${{ runner.temp }}/voxellive-payload-check")
+          with ZipFile(archive) as payload:
+              payload.extract("web/app.js", output)
+          print(output / "web/app.js")
+          PY
+          node --check "${{ runner.temp }}/voxellive-payload-check/web/app.js"
 
       - name: Set up Gradle 8.13
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
 
+      - name: Print effective Gradle configuration
+        shell: bash
+        run: |
+          echo '--- settings.gradle.kts ---'
+          cat settings.gradle.kts
+          echo '--- build.gradle.kts ---'
+          cat build.gradle.kts
+          echo '--- app/build.gradle.kts Chaquopy config ---'
+          grep -n -A8 -B3 'chaquopy' app/build.gradle.kts
+
       - name: Build debug APK
-        run: gradle --no-daemon :app:assembleDebug --stacktrace
+        shell: bash
+        run: gradle --no-daemon --refresh-dependencies :app:assembleDebug --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VoxelLive-Independent-3.3.0-debug
+          name: VoxelLive-Independent-3.3.1-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
 
   windows-bridge:
-    name: Build Windows PC Bridge EXE
+    name: Build VoxelLive Windows PC Bridge EXE
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -80,19 +172,28 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install PyInstaller
-        run: python -m pip install --upgrade pyinstaller
-
-      - name: Test and package PC Bridge
+      - name: Check Windows Bridge source
         shell: pwsh
         run: |
-          python -m unittest discover -s tests -v
-          python -m PyInstaller --noconfirm --clean --onefile --console --name VoxelLive-PC-Bridge bridge/pc_bridge.py
+          if (!(Test-Path "bridge/pc_bridge.py")) { throw "bridge/pc_bridge.py tidak ditemukan. Periksa struktur repository." }
+          if (!(Test-Path "tests")) { throw "Folder tests tidak ditemukan." }
 
-      - name: Upload Windows EXE artifact
+      - name: Run project unit tests
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
+      - name: Install PyInstaller
+        shell: pwsh
+        run: python -m pip install --upgrade pyinstaller
+
+      - name: Build Windows EXE
+        shell: pwsh
+        run: python -m PyInstaller --noconfirm --clean --onefile --console --name VoxelLive-PC-Bridge bridge/pc_bridge.py
+
+      - name: Upload Windows Bridge artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VoxelLive-PC-Bridge-Windows
+          name: VoxelLive-3.3.1-PC-Bridge-Windows
           path: dist/VoxelLive-PC-Bridge.exe
           if-no-files-found: error
           retention-days: 14
